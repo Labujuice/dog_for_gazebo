@@ -1,5 +1,21 @@
 # 🐕 Go2 Quadruped Control in Gazebo Harmonic
 
+本 repo 有**兩隻狗**，依環境選一隻啟動：
+
+| | A. quad-sdk 原版 Go2 | B. Standalone Go2 |
+|---|---|---|
+| 模型 | Unitree Go2（quad-sdk submodule 內） | 自建 SDF，照 Go2 真實尺寸/關節限位/扭矩 |
+| 控制器 | CMU quad-sdk NMPC + WBC（目標 ROS 2 Jazzy，尚未接通，見 docs/QUAD_SDK_AUDIT.md） | trot/walk 步態 + IK + IMU 姿態回饋（純 gz transport） |
+| 需求 | Docker / ROS 2 Jazzy + Gazebo Harmonic，submodule init | 只要 gz-sim 8.x + Python（gz.transport13） |
+| 啟動 | `./run.sh`（見下方快速開始） | `./run_standalone.sh` |
+| 驗證 | PS4 手把 + FSM 行為測試 | `./run_standalone.sh --headless-test` |
+| 已驗證行為 | 待 Docker 環境實測（submodule 為 ROS 2 quad-sdk 含 Go2，見 docs/QUAD_SDK_AUDIT.md） | 前進/後退/側移/旋轉/蹲/趴/站/跳；樓梯不穩定（已知限制） |
+
+Standalone 版細節見 [docs/STANDALONE.md](docs/STANDALONE.md)；步行渲染圖在 `docs/images/`。
+兩隻狗 topic 分開：A 用 ROS 2 `/cmd_vel` 等，B 用 gz `/model/go2/*`，可同時放進同一世界不衝突。
+
+---
+
 基於 CMU **quad-sdk** 開源框架，在 **Gazebo Harmonic (gz-sim 8.x)** 中使用 **PS4 手把**（DualShock 4）即時操控 **Unitree Go2** 四足機器狗的 **ROS 2 Jazzy** 生產級控制專案。
 
 ---

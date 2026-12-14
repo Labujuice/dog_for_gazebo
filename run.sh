@@ -21,6 +21,38 @@ if [ -e "/dev/input/js0" ]; then
     JS_ARGS="--device=/dev/input/js0:/dev/input/js0"
 fi
 
+
+function preflight() {
+    # A 版 (quad-sdk 原版) 啟動前檢查，見 docs/QUAD_SDK_AUDIT.md。
+    # 缺件就直接退出，不要先花時間建 Docker 映像。
+    if [ "${GO2_SKIP_PREFLIGHT:-0}" = "1" ]; then
+        echo "=== preflight 已略過 (GO2_SKIP_PREFLIGHT=1) ==="
+        return 0
+    fi
+    local missing=0
+    local f
+    for f in \
+        "src/quad-sdk/quad_utils/launch/quad_gazebo.py" \
+        "src/quad-sdk/quad_utils/launch/planning.py" \
+        "src/quad-sdk/quad_utils/config/go2.yaml"; do
+        if [ ! -f "$PROJECT_DIR/$f" ]; then
+            echo "preflight 缺件: $f"
+            missing=1
+        fi
+    done
+    if ! find "$PROJECT_DIR/src/quad-sdk" -maxdepth 3 -type d -name "go2_description" 2>/dev/null | grep -q .; then
+        echo "preflight 缺件: src/quad-sdk 內找不到 go2_description 目錄"
+        missing=1
+    fi
+    if [ "$missing" = "1" ]; then
+        echo "=== A 版 quad-sdk 缺件，無法啟動 ==="
+        echo "先 git submodule update --init 再跑 ./run.sh preflight；細節見 docs/QUAD_SDK_AUDIT.md"
+        echo "B 版 standalone 可直接跑: ./run_standalone.sh"
+        return 1
+    fi
+    echo "=== preflight 通過 ==="
+}
+
 function build_image() {
     echo "=== [1/2] 正在建構 Docker 映像 ($IMAGE_NAME) ==="
     docker build -t "$IMAGE_NAME" -f "$PROJECT_DIR/docker/Dockerfile" "$PROJECT_DIR"
@@ -223,20 +255,23 @@ function run_test() {
 ACTION="${1:-start}"
 
 case "$ACTION" in
+    preflight)
+        preflight
+        ;;
     start|"")
-        run_start
+        preflight && run_start
         ;;
     build)
-        build_image
+        preflight && build_image
         ;;
     compile)
-        compile_ws
+        preflight && compile_ws
         ;;
     sim)
-        run_sim
+        preflight && run_sim
         ;;
     teleop)
-        run_teleop
+        preflight && run_teleop
         ;;
     keyboard)
         run_keyboard
@@ -245,15 +280,13 @@ case "$ACTION" in
         run_bash
         ;;
     test)
-        run_test
+        preflight && run_test
         ;;
     all)
-        build_image
-        compile_ws
-        run_start
+        preflight && build_image && compile_ws && run_start
         ;;
     *)
-        echo "使用方式: $0 [start|keyboard|sim|teleop|compile|build|test|bash|all]"
+        echo "使用方式: $0 [start|keyboard|sim|teleop|compile|build|test|bash|all|preflight]"
         echo "  (無參數或 start): 一鍵自動檢查編譯並啟動 Gazebo 模擬與 WASD 鍵盤控制儀表板"
         echo "  keyboard        : 單獨啟動 WASD 鍵盤控制儀表板"
         echo "  sim             : 啟動 Gazebo Clean World 模擬"
