@@ -17,7 +17,7 @@
 結論：**A 版不需要移植**，它本來就是 ROS 2 + Go2。`go2_clean.launch.py`
 include 的檔案都存在（`src/quad-sdk` 維持於 `cd220bbd` 未修改）。
 
-## 已驗證（`go2-quadruped-control:latest` 無頭實測，見 swarm commit `0f8a9cd`）
+## 已驗證（`go2-quadruped-control:latest` 無頭實測，cherry-pick commits `8fd7e25`、`d12834d`）
 1. **Launch 參數相容性**：`go2_clean.launch.py` 參數對齊 `quad_gazebo.py`（5/5）與
    `planning.py`（7/7）；已改以 `OpaqueFunction` + `json.dumps` 傳遞 `robot_name` 與
    `init_pose`（`go2_teleop.launch.py` 亦補上 `init_pose` 宣告與轉傳）。
@@ -37,17 +37,46 @@ include 的檔案都存在（`src/quad-sdk` 維持於 `cd220bbd` 未修改）。
    - `AFTER_YAW`（3s sim @ `wz=0.6`）：`dyaw=+69.6deg`（`wz=+0.534`）
    - `AFTER_STOP`（2s sim @ `0`）：`fsm=STAND vel=(+0.006,-0.003,+0.002)`
    - `AFTER_SIT_DOWN`（3s sim）：`fsm=SIT pos=(+0.914,-0.088,+0.105)`
-4. **`test_go2_behaviors.py` 冷啟動無頭實測**（於 `t=3s` 啟動，早於 auto-stand 完成）：
-   6/7 通過（TEST 2 bounce `1.79 mm`、TEST 3 fwd `0.94 m`、TEST 4 omni ok、
-   TEST 5 roll/pitch std `0.02°/0.11°`、TEST 6 3 sit-stand cycles ok、
-   TEST 7 ESTOP `0.508 s`）；TEST 1 因在 `SIT->STAND` 起身途中取樣而失敗
-   （`Z std: 38.51 mm`、`Max |Roll|: 0.31°`、`Max |Pitch|: 1.16°`）。
+4. **`test_go2_behaviors.py` 冷啟動無頭實測**（`d12834d`，於冷啟動即執行，總耗時 `68.165s`）：
+   **7/7 通過**（加入 `setUpClass` 就緒等待：`/odom >= 20`、`/imu >= 1`、`fsm != UNKNOWN`、`STAND` 且 `0.20 <= z <= 0.34`；補上 `TEST 4` 全向位移斷言、`TEST 6` 真實 Z 高度斷言、`TEST 7` ESTOP 等待與阻擋 `cmd_vel` 漂移檢查）：
+   - `TEST 1` 靜態站立穩定性：`Z std=0.29mm`、`Roll=0.00°`、`Pitch=0.43°`
+   - `TEST 2` 站立 Z 軸震盪檢查（未注入自由落體墜落）：resting Z range `0.57mm`
+   - `TEST 3` Trot 前進：`dx=+0.98m`
+   - `TEST 4` 全向移動：`lat_dy=+0.41m`、`back_dx=-0.55m`、`dyaw=+37.0°`
+   - `TEST 5` 平衡穩定度檢查（未注入外部 20 N 側向衝量）：`Roll std=0.01°`、`Pitch std=0.00°`
+   - `TEST 6` 坐下站起循環：3 次皆達 `SIT z < 0.16m` / `STAND z > 0.22m`
+   - `TEST 7` 緊急停止：`ESTOP=0.176s`，後續 `cmd_vel` 漂移 `0.033m`
+   （修正前 `8fd7e25` 時期於 `t=3s` 啟動曾為 6/7，僅 TEST 1 於起身途中取樣未過。）
+5. **Teleop 與 Launch 修正與實測**（`d12834d`，`go2-quadruped-control:latest` headless、`src/quad-sdk` `:ro`）：
+   - **`keyboard_teleop.py`**（真實 PTY → `go2_clean.launch.py gui:=false`）：
+     - 移除直連 `/{ns}/cmd_vel` 與 `/{ns}/control/mode` 發布，統一經 `teleop_mapper` 做 FSM 閘門（修正前在 `ESTOP` 中仍繞過發送 `10/10` 非零 `(0.3,0,0)`）；`ESTOP` 阻擋移動/跳躍鍵，`SIT`/`SIT_DOWN`/`ESTOP`/`RECOVERY_STAND` 歸零並抑制 `/cmd_vel`，不再送出無效的 `"POSTURE"` 至 `/go2/fsm_cmd`。
+     - 改為啟動時呼叫一次 `tty.setraw(..., TCSADRAIN)`（取代每次 poll 的 `TCSAFLUSH` 避免掉鍵），並以 `os.read(fd, 1)` 繞過 `TextIOWrapper` 緩衝（避免 `\x1b[A/B/C/D` 方向鍵誤觸 `ESTOP`），每輪最多 drain 5 個 callback。
+     - 移除冷啟動 `initial_standup()`（原本於剛 spawn 尚在落下之 `SIT` 狀態送出 `STAND_UP` 曾導致翻覆至 `Roll=180°`），改依賴 `teleop_mapper` 10s 自動站立或手動按 `X`。
+     - 實測通過：`w` (`+0.503m`)、`s` (`-0.428m`)、`a` (`+0.290m`)、`d` (`-0.286m`)、`q` (`+40.2°`，修正前掉鍵)、`e` (`-38.7°`)、`2+w` turbo (`+0.764m`) vs `1+w` (`+0.460m`)、`b/x/c`、`p`/`ESC` ESTOP (`v_pre=0.549->0.000`, `t_stop=0.275s`, `modes=[4]`)、方向鍵不誤觸 ESTOP、`ESTOP` 下按 `w` 阻擋 (`nz=0/71`, `dist=0.000m`)、`x` 自 `ESTOP` 恢復 (`z=0.270m`, `modes=[0,1]`)。
+   - **`teleop_mapper.py`**（模擬 PS4 `/joy` → `go2_clean.launch.py`）：
+     - 修正 `L1` 放開/停止滑行：`local_planner.cpp` 有 `cmd_vel_filter_const=0.10` 與 `last_cmd_vel_msg_time_max=2.0s`，單發一次零 `Twist()` 後機器狗仍以 `0.507–0.762 m/s`（`wz=-0.957`）滑行逾 2s；改為於 `fsm_timer_callback` 在 `STAND`/`ESTOP`/`SIT_DOWN`/`RECOVERY_STAND` 持續發布零 `Twist()`，放開 `L1` 後煞停至 `0.001–0.020 m/s`。
+     - 修正 `ESTOP` 恢復：`quad-sdk` 的 `RobotDriver::controlModeCallback` 忽略自 `SAFETY(4)` 直跳 `READY(1)`（須先經 `SIT(0)`）。現從 `ESTOP` 送 `STAND_UP` 會進入 `RECOVERY_STAND`（先發一次 `mode=0`，`+0.6s` 發一次 `mode=1`，合計 `>2.1s` 切回 `STAND`）；從 `ESTOP` 送 `BALANCE` 則維持 `ESTOP`（不再誤報 `STAND`）。
+     - FSM 計時器改用 `_now_sec()`（ROS clock / sim time，fallback wall time），並修正 `/go2/posture_cmd` 50 Hz 自迴圈（僅值變更時發布並忽略自身回音）。
+     - 實測通過：`Square`/`X`/`Circle`、無 `L1` deadman (`dist=0.001m`)、`L1` 搖桿全向與 `L1+R1` turbo (`+1.406m`, `max_v=0.946`, 放開 `end_v=0.020`)、`OPTIONS` ESTOP (`t_stop=0.240s`, `modes=[4]`)、`ESTOP` 下 `L1+fwd` 阻擋 (`dist=0.010m`)、`X` 與 `Square+X` 恢復 (`modes=[0,1]`, `z=0.270–0.271m`)、`Circle` 維持 `ESTOP` (`z=0.077m`)。
+   - **`go2_teleop.launch.py`**（`gui:=false joy_dev:=/dev/input/js2`）：
+     - 修正 ROS 2 Jazzy executable 名稱（原 `teleop_twist_joy_node` 不存在導致 launch crash → 改為 `executable='teleop_node'`）。
+     - 透過 `OpaqueFunction` 將 `joy_dev` (`/dev/input/jsN`) 解析為 `joy_node` 的 `device_id=N`。
+     - 新增 `enable_teleop_twist_joy`（預設 `false`），讓 `teleop_mapper` 成為唯一 `/joy -> /{ns}/cmd_vel` 映射節點，避免雙重發布與 turbo 倍率衝突（`0.9` vs `1.0`）。
+     - 實測通過：預設與 `enable_teleop_twist_joy:=true` 皆 0 error（`device_id=2`；`/joy_node`、`/teleop_mapper`、`/teleop_twist_joy_node` 皆正常啟動）。
 
-## 還沒驗證的 / 已知細節
+## 未接線至 `quad-sdk` 的功能
+- **`/go2/posture_cmd` 完全未接線**（實測 `pubs=1 subs=2`，`quad-sdk` 端 **0 subscriber**）：
+  - `L2/R2` / `r`/`f` 高度調整：無效（實測 `z` 維持 `0.269–0.271m`）。
+  - `D-pad` roll/pitch 微調：無效（實測 `roll=+0.02°`, `pitch=-0.38..-0.39°`）。
+  - `Triangle` / `j` 跳躍：無效（實測 `dz=+0.000m`）。
+  - 原因：`local_planner.cpp` 將 `cmd_vel_[2..4]` 歸零，並僅於啟動時讀取固定 `desired_height: 0.3`；若不修改 `src/quad-sdk` 無法支援上述動作。
+
+## 還沒驗證的 / 已知限制
 1. 全新機器從頭建置 Docker 映像與 colcon 編譯（本次實測沿用既有映像與已編譯之 `quad-sdk`）。
-2. GUI 畫面渲染與實體 PS4 DualShock 4 手把操控（另 `go2_teleop.launch.py` 宣告 `joy_dev`，但 `joy_node` 使用 `device_id: 0`）。
-3. `test_go2_behaviors.py` 於完成 auto-stand 後重跑之 TEST 1 結果（本次僅驗證冷啟動 6/7）。
-4. 其他已知細節：`keyboard_teleop.py` 同時發布 `/cmd_vel` 與 `/{ns}/cmd_vel`（保留相容 standalone，會繞過 `teleop_mapper` FSM 閘門）；`/{ns}/imu` 約 ~2 Hz；`teleop_mapper.py` FSM timer 用 `time.time()`，而 `auto_stand_timer` 用 `use_sim_time=true`。
+2. GUI 畫面渲染與實體 PS4 DualShock 4 手把硬體操控。
+3. **`quad-sdk` 翻覆無法自救**：若機器狗翻倒至 `Roll ≈ ±180°`，無法自行翻正。
+4. **`test_go2_behaviors.py` 測試涵蓋範圍限制**：`TEST 2` 與 `TEST 5` 實際僅檢查靜態站立穩定度，未注入自由落體墜落或外部 20 N 衝量。
+5. **其他細節**：`/{ns}/imu` 實測頻率僅 `~2 Hz`（`2.07 Hz`）；`keyboard_teleop.py` 尚有一個無害未使用的 `self.fsm_received` 欄位。
 
 ## preflight
 `./run.sh` 已恢復可執行權限（`100755`），`preflight()` 改用 `find -L` 支援 symlinked `src/quad-sdk`，並在 usage help 補上 `preflight` 說明。實測：

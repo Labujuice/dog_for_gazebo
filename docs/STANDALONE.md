@@ -28,8 +28,15 @@ python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定
 
 範例：`gz topic -t /model/go2/cmd_vel -m gz.msgs.Twist -p 'linear: {x: 0.5}'`
 
-### 安全與行為細節（`gait_controller.py`）
+> **多行程 CLI 注意事項（`gz topic -p`）**：
+> - 單次 `gz topic -p` 啟動耗時約 `0.933–0.936s`（大於預設 `0.5s` watchdog），重複呼叫會造成走走停停（例如 `fwd 0.6` 實際均速僅 `+0.11 m/s`）。
+> - 單次 `gz topic -p` 因 discovery race 即使 `rc=0` 仍會靜默遺失約 **20–30%** 的指令（實測 `/model/go2/posture` 的 `0.20`、`0.05`、`-1.0`、`0.60` 等皆曾掉包）。
+> - 長時間／可靠控制建議改用**常駐 `gz.transport13` publisher**（實測穩定不掉包）。
+
+### 安全與行為細節（`gait_controller.py`，含 `8fa756d` 修正）
 - **`GO2_CMD_TIMEOUT` watchdog**：預設 `0.5` s（設 `<= 0` 可停用）。`_cmd` callback 在收到指令時標記更新，由 `step(t)` 以當前控制時間（`sim_test.py` 為 sim time，`run()` 為經過的 wall time）記錄 `_cmd_t`；若超過 timeout 未收到新指令，自動將 `vx`、`vy`、`yaw` 歸零。
+- **Yaw 方向修正（`8fa756d`）**：修正前 `fx` / `fy` 的 yaw 分量符號相反（`+yaw_eff*hy` / `-yaw_eff*hx`），造成 `+wz` 反轉向右轉（`wz=+0.8 -> -0.97 rad/s`），並使 `YAW_DAMP`/`YAW_HOLD` 變為正回饋。現已修正為 `-yaw_eff*hy` / `+yaw_eff*hx`，`+wz` 正確 CCW 左轉（`+0.89 rad/s`）。
+- **正值姿態高度夾限（`8fa756d`）**：修正前送入 `0.60` 會超出腿長上限（`~0.39 m`），切回 `0.32` 須等約 1.5–2.0s 才開始下降。現已將正值 `posture` 夾限至 `[0.09, 0.39]`（負值仍代表趴下 `0.09`），超限指令切回後立即下降。
 - **跳躍高度還原**：觸發跳躍時記錄跳前 `height_target`，於收尾恢復與完成時還原（例如從蹲姿 `h=0.20` 跳躍後回到 `h=0.20`，而非寫死 `0.32`）。
 - **輸入防護與姿態保持**：`_cmd` / `_posture` / `_jump` / `_gait` 均以 `math.isfinite` 過濾 NaN/Inf；`YAW_HOLD` 與 `yaw_target` 更新已移出四腿迴圈，每個 `step()` 執行一次。
 
@@ -53,14 +60,18 @@ python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定
 - `src/go2_sim/worlds/standalone_world.sdf` — 平地世界
 
 ## 已驗證（`go2-quadruped-control:latest`，`gz-sim 8.15.0` headless）
-`gz sdf -k src/go2_sim/models/go2/model.sdf` → `Valid.`
+`gz sdf -k src/go2_sim/models/go2/model.sdf` → `Valid.`（註：`gz sdf -k standalone_world.sdf` 會回 `rc=255` `Unable to find uri[model://go2]`，因 `gz sdf -k` 忽略 `GZ_SIM_RESOURCE_PATH`；`gz sim` 可正常載入。）
 
-`./run_standalone.sh --headless-test`（exit 0，`RESULT UPRIGHT`）：
+`./run_standalone.sh --headless-test`（`8fa756d` 修正後，exit 0，`RESULT UPRIGHT`）：
+- `jump_crouch`：`apex=0.540`、`end_z=0.217`、`ok=True`
+- `watchdog`（預設 `0.50s`）：`walk_dist=1.060`、`drift=0.000`、`ok=True`
+
+`./run_standalone.sh --headless-test` 細項（`7d0fd85` 修正前 yaw 符號之舊基準；**更正**：舊紀錄 `yaw=+2.756` 實為 CW `-3.527 rad` 繞過 `-π` 之結果，非左轉）：
 - `stand settle`: `x=-0.035 y=+0.000 z=0.339 roll=+0.000 pitch=-0.006 yaw=+0.000`
 - `forward vx=0.6 6s`: `x=+3.153 y=-0.125 z=0.337 roll=+0.042 pitch=-0.043 yaw=-0.029`（stop `x=+3.251`）
 - `backward vx=-0.5 4s`: `x=+1.270 y=-0.013 z=0.331 roll=+0.017 pitch=-0.020 yaw=-0.053`
 - `lateral vy=0.4 4s`: `x=+1.434 y=+1.207 z=0.337 roll=+0.034 pitch=-0.030 yaw=-0.224`
-- `yaw 0.8 4s`: `x=+1.411 y=+1.323 z=0.338 roll=+0.029 pitch=-0.022 yaw=+2.756`（stop4 `yaw=+2.712`）
+- `yaw 0.8 4s`（**`8fa756d` 修正後**）：CCW 左轉 `+3.484 rad`（`-0.157 -> -2.956`；修正前為反向 CW `-3.527 rad` 繞過 `-π` 誤判為 `+2.756`）
 - 姿態：`crouch h=0.20 z=0.217`、`lie h=-1 z=0.112`、`stand up h=0.32 z=0.339`
 - 跳躍：`jump + recover 3s` `z=0.339`（`apex z=0.535`）
 - 蹲姿跳躍：`jump_crouch` `apex z=0.538`、`crouch_z=0.217`、`end_z=0.217`、`height_target=0.200`、`ok=True`
@@ -68,7 +79,21 @@ python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定
 - 另測 `GO2_CMD_TIMEOUT=0.2 sim_test.py watchdog`：`timeout=0.20s`、`walk_dist=0.985`、`zeroed=True`、`drift=0.000`、`ok=True`
 - 另測最小環境自動 source `/opt/ros/jazzy/setup.bash`（exit 0，`RESULT UPRIGHT`，watchdog `walk_dist=1.115`、`drift=0.000`）
 
+獨立多行程實測（`8fa756d`，`gz sim -s -r` + `gait_controller.py` 分離行程，常駐 `gz.transport13` publisher）：
+- **`/model/go2/cmd_vel`（2.5s）**：`fwd +0.6` `bx=+1.210 (+0.48 m/s)`、`bwd -0.5` `bx=-0.913 (-0.35 m/s)`、`left +0.4` `by=+0.706 (+0.28 m/s)`、`right -0.4` `by=-0.723 (-0.29 m/s)`、`yaw +0.8` `dyaw=+2.239 (+0.89 rad/s)`、`yaw -0.8` `dyaw=-2.212 (-0.88 rad/s)`、`diag (0.4, 0.3)` `bx=+0.720 (+0.29 m/s), by=+0.588 (+0.23 m/s)`；發送端結束後 watchdog 煞停（`cum_bx=+0.2986m`），`nan`/`inf` 拒絕。
+- **`/model/go2/posture`（含 `[0.09, 0.39]` 夾限）**：`0.20 -> z=0.217`、`-1.0 -> z=0.112`、`0.32 -> z=0.339`、`0.0/0.05 -> z=0.112`（夾限 `0.09`，回 `0.32` 立即恢復：`0.5s:0.177, 1.0s:0.238, 1.5s:0.298, 2.0s:0.339`）、`0.60 -> z=0.408`（夾限 `0.39`，回 `0.32` 立即下降：`0.5s:0.338, 1.0s:0.339`），`nan`/`inf`/`-inf` 拒絕。
+- **`/model/go2/jump`（`RTF ~ 1.0`）**：`0`/`-1`/`nan`/`inf` 忽略；站姿 `0.339 -> apex 0.470–0.499 -> 0.339`、蹲姿 `0.217 -> apex 0.471–0.515 -> 0.217`。
+- **`/model/go2/gait` 即時切換 `0 -> 1 -> 0`（`vx=0.5`）**：全程保持直立，但 `walk` 在平地上側向／偏航漂移與橫滾較明顯：
+  - `trot 3.02s`: `+0.40 m/s`、`by=+0.075`、`dyaw=+0.131`、`|r|max=0.070`
+  - `walk 3.81s`: `+0.48 m/s`、`by=+1.080`、`dyaw=+0.569`、`|r|max=0.174`
+  - `trot 2.98s`: `+0.42 m/s`、`by=+0.087`、`dyaw=-0.030`、`|r|max=0.056`
+  - `nan`/`inf` 拒絕。
+- **視覺檢查（`ogre2` + `LIBGL_ALWAYS_SOFTWARE=1`）**：姿勢與幾何正確（直立、深色頭部朝 `+x`、膝關節向後彎、趴姿貼地）；小瑕疵為 hip 圓柱採直立擺放、腳掌球體無 `<visual>`。
+
 已知限制與未重測項目：
+- **低 RTF 跳躍失敗**：在低 RTF（軟體渲染）環境下跳躍兩次皆翻覆（`z=0.101` 崩塌／`r=3.135, p=-1.31` 後空翻），主因 `gait_controller.py` 在 `run()` 中使用 wall time 而非 sim clock。
+- **`gz topic -p` 單次 CLI 延遲與掉包**：單次呼叫耗時 `~0.933–0.936s`（大於預設 `0.5s` watchdog），且即使 `rc=0` 仍因 discovery race 靜默遺失約 20–30% 訊息。
+- **與 A 版（`quad-sdk`）並存注意事項**：控制／感測 topic 零衝突，但 (a) 兩版皆在 `GZ_SIM_RESOURCE_PATH` 定義 `model://go2`（A 放前面會使 `standalone_world.sdf` 尋找 `go2_description/models/go2/go2.sdf` 而崩潰；B 放前面會使 `quad-sdk` 缺少 `dae/` mesh），(b) 兩版皆發布 gz `/clock`，同時開兩個 `gz sim` server 時需設定不同的 `GZ_PARTITION`。
 - `sim_test.py stairs`（0.08 m/階）：exit 1、`RESULT FELL`（爬階時 `x=+0.326 y=+0.594 z=0.193 roll=-1.722`；已修正不再落入 `stand settle`），屬位置控制步態已知限制，需力控/WBC 才穩。
 - `guanxin_city` 單一 Gazebo 步行（6s 前進 `2.60m`）由 PR 作者回報；因本 repo checkout 不含 `Hsinchu-Guanxin-Park`，尚未在此重測驗證。
 
