@@ -101,6 +101,15 @@ python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定
 - **Gazebo 3D GUI 實測（Xwayland `:0`）**：`standalone_world.sdf` + `gait_controller.py` 於 `go2-quadruped-control:latest`（Intel UHD 620 `/dev/dri`、`GZ_PARTITION=go2_standalone`、唯讀掛載 `$XAUTHORITY` 至 `/tmp/.Xauth`，未修改 `xhost`）實測確認：`Gazebo Sim` (`gz-sim-gui`) `1000x845` 已映射，0 Qt/X11/GLX/OGRE 錯誤；透過 `/world/go2_standalone/control`（`pause: false`）解除暫停後 `rtf=1.000`、`pos=(-0.035, -0.000, 0.339)`、`roll=-0.01°`、`pitch=-0.34°`、`yaw=-0.21°`。
 - **視覺檢查（`ogre2` + `LIBGL_ALWAYS_SOFTWARE=1`）**：姿勢與幾何正確（直立、深色頭部朝 `+x`、膝關節向後彎、趴姿貼地）；小瑕疵為 hip 圓柱採直立擺放、腳掌球體無 `<visual>`。
 
+## 渲染截圖（`docs/images/`）
+| 站立（3/4） | 站立（側面） | 步行 trot（3/4） | 步行 trot（側面） |
+|---|---|---|---|
+| ![stand 3q](images/b_standing_3q.png) | ![stand side](images/b_standing_side.png) | ![walk 3q](images/b_walking_3q.png) | ![walk side](images/b_walking_side.png) |
+
+| 蹲低（`0.20m`） | 趴下（`-1.0`） | 跳躍頂點（`z=0.515m`） | A 版 `quad-sdk` 站立 |
+|---|---|---|---|
+| ![crouch](images/b_crouching_side.png) | ![lie](images/b_lying_side.png) | ![jump](images/b_jump_apex_side.png) | ![a stand](images/a_go2_stand.png) |
+
 已知限制與未重測項目：
 - **`run_standalone.sh` 預設暫停且無內建互動式鍵盤 teleop**：`gz sim` 未加 `-r`（需按 Play 或呼叫 `/world/go2_standalone/control` `pause: false`），且 repo 未附 B 版互動式鍵盤腳本。
 - **低 RTF 跳躍失敗**：在低 RTF（軟體渲染）環境下跳躍兩次皆翻覆（`z=0.101` 崩塌／`r=3.135, p=-1.31` 後空翻），主因 `gait_controller.py` 在 `run()` 中使用 wall time 而非 sim clock。
