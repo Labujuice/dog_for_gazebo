@@ -4,15 +4,16 @@
 
 | | A. quad-sdk 原版 Go2 | B. Standalone Go2 |
 |---|---|---|
-| 模型 | Unitree Go2（quad-sdk submodule 內） | 自建 SDF，照 Go2 真實尺寸/關節限位/扭矩 |
-| 控制器 | CMU quad-sdk NMPC + WBC（目標 ROS 2 Jazzy，尚未接通，見 docs/QUAD_SDK_AUDIT.md） | trot/walk 步態 + IK + IMU 姿態回饋（純 gz transport） |
-| 需求 | Docker / ROS 2 Jazzy + Gazebo Harmonic，submodule init | 只要 gz-sim 8.x + Python（gz.transport13） |
+| 模型 | Unitree Go2（quad-sdk submodule 內） | 自建 SDF，簡化幾何，套用 Go2 真實扭矩/速度限位（細節見 docs/STANDALONE.md） |
+| 控制器 | CMU quad-sdk NMPC + WBC（ROS 2 Jazzy，見 docs/QUAD_SDK_AUDIT.md） | trot/walk 步態 + IK + IMU 姿態回饋（純 gz transport） |
+| 需求 | Docker / ROS 2 Jazzy + Gazebo Harmonic，submodule init | gz-sim 8.x + Python（`gz.transport13`，例如 `go2-quadruped-control:latest` 容器；本機 Garden 7.9.0 不適用） |
+| 控制 Topics | ROS 2：`/{robot_ns}/cmd_vel`、`/cmd_vel`（relay）、`/{robot_ns}/control/mode`（另有 `/go2/*` FSM/姿態/遙測） | gz transport：`/model/go2/*`（`cmd_vel`、`posture`、`jump`、`gait`、`imu`） |
 | 啟動 | `./run.sh`（見下方快速開始） | `./run_standalone.sh` |
 | 驗證 | PS4 手把 + FSM 行為測試 | `./run_standalone.sh --headless-test` |
-| 已驗證行為 | 待 Docker 環境實測（submodule 為 ROS 2 quad-sdk 含 Go2，見 docs/QUAD_SDK_AUDIT.md） | 前進/後退/側移/旋轉/蹲/趴/站/跳；樓梯不穩定（已知限制） |
+| 已驗證行為 | `go2-quadruped-control:latest` headless：`robot_1` 站立(`z=0.271m`)/前進(`0.855m` @ 4s)/旋轉(`+69.6°` @ 3s)/停止/坐下(`z=0.105m`)、`/odom` & `/joint_states` relay、自訂 `robot_name`/`init_pose`(`dog2`) 皆通過；`test_go2_behaviors.py` 冷啟動 6/7 通過（TEST 1 於起身途中取樣未過）；GUI/PS4 待實測（見 docs/QUAD_SDK_AUDIT.md） | `gz-sim 8.15.0` headless `RESULT UPRIGHT`：前進/後退/側移/旋轉/蹲/趴/站/跳/蹲姿跳躍(`h=0.20` 還原)/`GO2_CMD_TIMEOUT` watchdog(`drift=0.000`)；樓梯 `RESULT FELL`（已知限制，見 docs/STANDALONE.md） |
 
-Standalone 版細節見 [docs/STANDALONE.md](docs/STANDALONE.md)；步行渲染圖在 `docs/images/`。
-兩隻狗 topic 分開：A 用 ROS 2 `/cmd_vel` 等，B 用 gz `/model/go2/*`，可同時放進同一世界不衝突。
+Standalone 版細節見 [docs/STANDALONE.md](docs/STANDALONE.md)；步行渲染圖 `docs/images/` 尚未上傳。
+兩隻狗 topic 分開：A 用 ROS 2 `/{robot_ns}/cmd_vel`、`/cmd_vel` relay、`/{robot_ns}/control/mode` 等，B 用 gz `/model/go2/*`，可同時放進同一世界不衝突。
 
 ---
 

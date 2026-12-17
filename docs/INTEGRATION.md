@@ -1,8 +1,10 @@
 # 與 Hsinchu-Guanxin-Park 專案整合指南
 
-> 更新（2026-12-15）：standalone Go2 已實測可直接 spawn 進關新路世界
+> 更新（2026-12-15）：PR 作者回報 standalone Go2 可直接 spawn 進關新路世界
 > （單一 Gazebo instance，`model://go2` + `model://guanxin_city`，
-> topic 在 `/model/go2/*` 與車輛不衝突），不需雙容器。
+> topic 在 `/model/go2/*` 與車輛不衝突），不需雙容器；該 `guanxin_city`
+> 步行測試（`2.60m`）由 PR 作者回報，因本 repo checkout 不含
+> `Hsinchu-Guanxin-Park`，尚未在此重測驗證。
 > 下方雙容器架構適用於 quad-sdk 原版（ROS 2）整合。
 
 本文件說明如何將 `go2-quadruped-control` 四足機器狗控制專案與 `Hsinchu-Guanxin-Park` 城市模擬專案進行跨容器整合與聯調。
