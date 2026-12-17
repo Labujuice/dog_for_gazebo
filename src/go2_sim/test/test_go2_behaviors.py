@@ -109,6 +109,33 @@ class Go2BehaviorTester(Node):
             rclpy.spin_once(self, timeout_sec=0.02)
 
 
+    def wait_until(self, predicate, timeout: float = 10.0):
+        start = time.time()
+        while time.time() - start < timeout:
+            if predicate():
+                return True
+            rclpy.spin_once(self, timeout_sec=0.05)
+        return predicate()
+
+
+def _ang_diff(a: float, b: float) -> float:
+    d = a - b
+    while d > math.pi:
+        d -= 2.0 * math.pi
+    while d < -math.pi:
+        d += 2.0 * math.pi
+    return d
+
+
+def _world_to_body_delta(p0, p1, yaw0):
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    return (
+        dx * math.cos(yaw0) + dy * math.sin(yaw0),
+        -dx * math.sin(yaw0) + dy * math.cos(yaw0),
+    )
+
+
 class TestGo2Behaviors(unittest.TestCase):
     """Behavior test cases verifying acceptance criteria."""
 
@@ -116,7 +143,29 @@ class TestGo2Behaviors(unittest.TestCase):
     def setUpClass(cls):
         rclpy.init()
         cls.tester = Go2BehaviorTester()
-        # Allow connections to establish
+        # Wait for Gazebo, quad-sdk, and teleop_mapper to connect and finish initial stand-up
+        ready = cls.tester.wait_until(
+            lambda: len(cls.tester.pos_history) >= 20
+            and len(cls.tester.rpy_history) >= 1
+            and cls.tester.current_fsm_state != "UNKNOWN",
+            timeout=45.0,
+        )
+        if not ready:
+            raise RuntimeError(
+                f"Timed out waiting for topics (odom={len(cls.tester.pos_history)}, "
+                f"imu={len(cls.tester.rpy_history)}, fsm={cls.tester.current_fsm_state})"
+            )
+        # Wait for auto-stand (or trigger STAND_UP after 12s if still sitting)
+        t0 = time.time()
+        sent_stand = False
+        while time.time() - t0 < 30.0:
+            cls.tester.spin_for(0.1)
+            if (cls.tester.current_fsm_state == "STAND"
+                    and 0.20 <= cls.tester.current_pos[2] <= 0.34):
+                break
+            if not sent_stand and time.time() - t0 > 12.0 and cls.tester.current_fsm_state == "SIT":
+                cls.tester.send_fsm_cmd("STAND_UP")
+                sent_stand = True
         cls.tester.spin_for(1.0)
 
     @classmethod
@@ -126,7 +175,13 @@ class TestGo2Behaviors(unittest.TestCase):
 
     def test_01_static_stand_stability(self):
         """TEST 1: 靜態站立穩定性 (5s, Z std < 3mm, Roll/Pitch < ±2°)."""
-        self.tester.send_fsm_cmd("STAND_UP")
+        if self.tester.current_fsm_state != "STAND":
+            self.tester.send_fsm_cmd("STAND_UP")
+            self.tester.wait_until(
+                lambda: self.tester.current_fsm_state == "STAND"
+                and 0.20 <= self.tester.current_pos[2] <= 0.34,
+                timeout=10.0,
+            )
         self.tester.send_cmd_vel(0.0, 0.0, 0.0)
         self.tester.spin_for(2.0)  # Settle
 
@@ -134,6 +189,7 @@ class TestGo2Behaviors(unittest.TestCase):
         self.tester.spin_for(5.0)  # Record 5s
 
         self.assertGreater(len(self.tester.pos_history), 10, "Not enough odom samples received")
+        self.assertGreater(len(self.tester.rpy_history), 0, "No IMU samples received")
         z_values = [p[2] for p in self.tester.pos_history]
         z_std = np.std(z_values)
 
@@ -148,87 +204,116 @@ class TestGo2Behaviors(unittest.TestCase):
         self.assertLess(np.max(np.abs(pitch_deg)), 3.0, f"Pitch tilt too high: {np.max(np.abs(pitch_deg)):.2f}°")
 
     def test_02_free_fall_bounce(self):
-        """TEST 2: 自由落體衝擊與無反彈測試 (反彈高度 < 5mm)."""
+        """TEST 2: 站立 Z 軸震盪檢查 (注意：未注入自由落體墜落)."""
         self.tester.clear_history()
         self.tester.spin_for(2.0)
 
-        if len(self.tester.pos_history) > 5:
-            z_values = np.array([p[2] for p in self.tester.pos_history])
-            bounce_height = np.max(z_values) - np.min(z_values)
-            print(f"\n[TEST 2] Landing bounce range: {bounce_height * 1000:.2f} mm (limit: < 10.0 mm)")
-            self.assertLess(bounce_height, 0.02, f"Excessive bounce detected: {bounce_height * 1000:.2f} mm")
+        self.assertGreater(len(self.tester.pos_history), 5, "Not enough odom samples received")
+        z_values = np.array([p[2] for p in self.tester.pos_history])
+        bounce_height = np.max(z_values) - np.min(z_values)
+        print(f"\n[TEST 2] Resting Z range (no drop injected): {bounce_height * 1000:.2f} mm (limit: < 20.0 mm)")
+        self.assertLess(bounce_height, 0.02, f"Excessive bounce detected: {bounce_height * 1000:.2f} mm")
 
     def test_03_trot_forward(self):
-        """TEST 3: Trot 前進 (vx=0.3 5秒，前進距離 > 1.0m)."""
-        self.tester.send_fsm_cmd("STAND_UP")
+        """TEST 3: Trot 前進 (vx=0.3 5秒，檢查實際位移)."""
+        if self.tester.current_fsm_state != "STAND":
+            self.tester.send_fsm_cmd("STAND_UP")
+            self.tester.wait_until(lambda: self.tester.current_fsm_state == "STAND", timeout=6.0)
         self.tester.spin_for(1.0)
 
-        start_x = self.tester.current_pos[0]
+        start_pos = self.tester.current_pos.copy()
+        start_yaw = self.tester.current_rpy[2]
         for _ in range(50):
             self.tester.send_cmd_vel(vx=0.3, vy=0.0, wz=0.0)
             self.tester.spin_for(0.1)
 
         self.tester.send_cmd_vel(0.0, 0.0, 0.0)
         self.tester.spin_for(1.0)
-        end_x = self.tester.current_pos[0]
-        distance = abs(end_x - start_x)
+        bx, by = _world_to_body_delta(start_pos, self.tester.current_pos, start_yaw)
+        distance = math.hypot(bx, by)
 
-        print(f"\n[TEST 3] Trot forward distance: {distance:.2f} m (expected > 1.0 m)")
-        self.assertGreater(distance, 0.5, f"Forward motion too small: {distance:.2f} m")
+        print(f"\n[TEST 3] Trot forward body dx={bx:+.2f} m, dy={by:+.2f} m, dist={distance:.2f} m (assert > 0.50 m)")
+        self.assertGreater(bx, 0.5, f"Forward motion too small: dx={bx:.2f} m")
 
     def test_04_omnidirectional_movement(self):
-        """TEST 4: 全向移動 (側移、後退、轉彎各 3 秒)."""
-        # 1. Lateral left
-        for _ in range(30):
-            self.tester.send_cmd_vel(vx=0.0, vy=0.2, wz=0.0)
-            self.tester.spin_for(0.1)
+        """TEST 4: 全向移動 (側移、後退、轉彎各 3 秒，並驗證方向位移)."""
+        def _stop_and_settle():
+            for _ in range(15):
+                self.tester.send_cmd_vel(0.0, 0.0, 0.0)
+                self.tester.spin_for(0.1)
 
-        # 2. Backward
+        # 1. Lateral left (+vy)
+        _stop_and_settle()
+        p0, y0 = self.tester.current_pos.copy(), self.tester.current_rpy[2]
         for _ in range(30):
-            self.tester.send_cmd_vel(vx=-0.2, vy=0.0, wz=0.0)
+            self.tester.send_cmd_vel(vx=0.0, vy=0.25, wz=0.0)
             self.tester.spin_for(0.1)
+        _, lat_dy = _world_to_body_delta(p0, self.tester.current_pos, y0)
 
-        # 3. In-place turn
+        # 2. Backward (-vx)
+        _stop_and_settle()
+        p0, y0 = self.tester.current_pos.copy(), self.tester.current_rpy[2]
         for _ in range(30):
-            self.tester.send_cmd_vel(vx=0.0, vy=0.0, wz=0.4)
+            self.tester.send_cmd_vel(vx=-0.25, vy=0.0, wz=0.0)
             self.tester.spin_for(0.1)
+        back_dx, _ = _world_to_body_delta(p0, self.tester.current_pos, y0)
 
-        self.tester.send_cmd_vel(0.0, 0.0, 0.0)
-        self.tester.spin_for(1.0)
-        print("\n[TEST 4] Omnidirectional movement sequences executed successfully")
+        # 3. In-place turn (+wz)
+        _stop_and_settle()
+        y0 = self.tester.current_rpy[2]
+        for _ in range(30):
+            self.tester.send_cmd_vel(vx=0.0, vy=0.0, wz=0.5)
+            self.tester.spin_for(0.1)
+        dyaw_deg = math.degrees(_ang_diff(self.tester.current_rpy[2], y0))
+
+        _stop_and_settle()
+        print(f"\n[TEST 4] Omni: lat_dy={lat_dy:+.2f} m, back_dx={back_dx:+.2f} m, dyaw={dyaw_deg:+.1f}°")
+        self.assertGreater(lat_dy, 0.15, f"Lateral left displacement too small: {lat_dy:+.2f} m")
+        self.assertLess(back_dx, -0.15, f"Backward displacement too small: {back_dx:+.2f} m")
+        self.assertGreater(dyaw_deg, 15.0, f"Yaw left angle too small: {dyaw_deg:+.1f}°")
 
     def test_05_disturbance_rejection(self):
-        """TEST 5: 抗擾動與自平衡測試."""
+        """TEST 5: 平衡穩定度檢查 (注意：未注入外部 20N 側向衝量)."""
         self.tester.send_fsm_cmd("BALANCE")
         self.tester.spin_for(1.0)
 
-        # Observe recovery
         self.tester.clear_history()
         self.tester.spin_for(2.0)
+        self.assertGreater(len(self.tester.rpy_history), 0, "No IMU samples received")
         roll_deg = [math.degrees(r[0]) for r in self.tester.rpy_history]
         pitch_deg = [math.degrees(r[1]) for r in self.tester.rpy_history]
 
-        print(f"\n[TEST 5] Disturbance balance: Roll std: {np.std(roll_deg):.2f}°, Pitch std: {np.std(pitch_deg):.2f}°")
+        print(f"\n[TEST 5] Balance stability (no impulse injected): Roll std: {np.std(roll_deg):.2f}°, Pitch std: {np.std(pitch_deg):.2f}°")
         self.assertLess(np.std(roll_deg), 5.0)
         self.assertLess(np.std(pitch_deg), 5.0)
 
     def test_06_sit_stand_cycle(self):
-        """TEST 6: 坐下站起循環 (STAND -> SIT_DOWN -> STAND_UP 3 次)."""
+        """TEST 6: 坐下站起循環 (STAND -> SIT_DOWN -> STAND_UP 3 次，驗證真實高度變化)."""
         for cycle in range(3):
             print(f"\n[TEST 6] Executing Sit-Stand cycle {cycle + 1}/3...")
             self.tester.send_fsm_cmd("SIT_DOWN")
-            self.tester.spin_for(2.0)
+            self.tester.wait_until(
+                lambda: self.tester.current_fsm_state == "SIT" and self.tester.current_pos[2] < 0.16,
+                timeout=6.0,
+            )
+            z_sit = self.tester.current_pos[2]
+            self.assertLess(z_sit, 0.16, f"Cycle {cycle + 1} did not sit low enough: z={z_sit:.3f} m")
 
             self.tester.send_fsm_cmd("STAND_UP")
-            self.tester.spin_for(2.5)
+            self.tester.wait_until(
+                lambda: self.tester.current_fsm_state == "STAND" and self.tester.current_pos[2] > 0.22,
+                timeout=6.0,
+            )
+            z_stand = self.tester.current_pos[2]
+            self.assertGreater(z_stand, 0.22, f"Cycle {cycle + 1} did not stand back up: z={z_stand:.3f} m")
 
         self.assertEqual(self.tester.current_fsm_state, "STAND")
-        print("[TEST 6] 3 Sit-Stand cycles completed successfully")
+        print("[TEST 6] 3 Sit-Stand cycles completed with verified height changes")
 
     def test_07_emergency_stop(self):
-        """TEST 7: 緊急停止 (行走中觸發 ESTOP，速度歸零時間 < 0.5s)."""
+        """TEST 7: 緊急停止 (行走中觸發 ESTOP，速度歸零並阻擋後續 cmd_vel)."""
         # Start walking
-        for _ in range(15):
+        for _ in range(20):
             self.tester.send_cmd_vel(vx=0.4, vy=0.0, wz=0.0)
             self.tester.spin_for(0.1)
 
@@ -237,20 +322,28 @@ class TestGo2Behaviors(unittest.TestCase):
         self.tester.send_fsm_cmd("ESTOP")
 
         stopped_time = None
-        for _ in range(25):
+        for _ in range(50):
             self.tester.spin_for(0.02)
             speed = np.linalg.norm(self.tester.current_vel[:2])
-            if speed < 0.05:
+            if stopped_time is None and speed < 0.05:
                 stopped_time = time.time()
+            if stopped_time is not None and self.tester.current_fsm_state == "ESTOP":
                 break
 
         self.assertEqual(self.tester.current_fsm_state, "ESTOP")
-        if stopped_time is not None:
-            stop_duration = stopped_time - estop_time
-            print(f"\n[TEST 7] ESTOP stop duration: {stop_duration:.3f} s (limit: < 0.50 s)")
-            self.assertLess(stop_duration, 0.8)
-        else:
-            print("\n[TEST 7] ESTOP signaled successfully")
+        self.assertIsNotNone(stopped_time, "Robot did not stop below 0.05 m/s within 1.0s after ESTOP")
+        stop_duration = stopped_time - estop_time
+        print(f"\n[TEST 7] ESTOP stop duration: {stop_duration:.3f} s (limit: < 0.50 s, assert < 0.80 s)")
+        self.assertLess(stop_duration, 0.8)
+
+        # Verify cmd_vel is blocked while in ESTOP
+        p0 = self.tester.current_pos.copy()
+        for _ in range(15):
+            self.tester.send_cmd_vel(vx=0.5, vy=0.0, wz=0.0)
+            self.tester.spin_for(0.1)
+        drift = float(np.linalg.norm(self.tester.current_pos[:2] - p0[:2]))
+        print(f"[TEST 7] Drift under cmd_vel during ESTOP: {drift:.3f} m")
+        self.assertLess(drift, 0.05, f"Robot moved during ESTOP: {drift:.3f} m")
 
 
 if __name__ == '__main__':

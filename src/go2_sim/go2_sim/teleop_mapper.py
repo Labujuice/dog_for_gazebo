@@ -88,6 +88,8 @@ class TeleopMapperNode(Node):
         self.jump_start_time = 0.0
         self.recovery_step = 0
         self.recovery_start_time = 0.0
+        self.recovery_mode_sent = -1
+        self._last_published_posture = None
 
         # Previous button states for edge detection
         self.prev_buttons = []
@@ -138,6 +140,28 @@ class TeleopMapperNode(Node):
         # Auto-standup timer: automatically stand up 10s after node start once controllers are ready
         self.auto_stand_timer = self.create_timer(10.0, self.auto_stand_callback)
         self.get_logger().info('TeleopMapperNode started for namespace: %s' % self.robot_ns)
+
+    def _now_sec(self) -> float:
+        """Return ROS clock time (sim time when enabled) with wall-clock fallback."""
+        now_sec = self.get_clock().now().nanoseconds * 1e-9
+        return now_sec if now_sec > 0.0 else time.time()
+
+    def _publish_posture(self, force: bool = False):
+        """Publish posture command only on change to avoid self-loop churn."""
+        key = (round(self.target_height, 4), round(self.target_roll, 4), round(self.target_pitch, 4))
+        if not force and key == self._last_published_posture:
+            return
+        self._last_published_posture = key
+        posture_msg = Twist()
+        posture_msg.linear.z = float(self.target_height)
+        posture_msg.angular.x = float(self.target_roll)
+        posture_msg.angular.y = float(self.target_pitch)
+        self.posture_cmd_pub.publish(posture_msg)
+
+    def _publish_mode(self, mode: int):
+        mode_msg = UInt8()
+        mode_msg.data = int(mode)
+        self.control_mode_pub.publish(mode_msg)
 
     def auto_stand_callback(self):
         if self.auto_stand_timer is not None:
@@ -236,45 +260,51 @@ class TeleopMapperNode(Node):
 
         if cmd_str == "ESTOP":
             self.fsm_state = "ESTOP"
-            # Publish safety mode to quad-sdk
-            mode_msg = UInt8()
-            mode_msg.data = 4  # SAFETY
-            self.control_mode_pub.publish(mode_msg)
-            # Publish 0 cmd_vel
+            self._publish_mode(4)  # SAFETY
             self.cmd_vel_pub.publish(Twist())
 
         elif cmd_str == "STAND_UP":
+            if self.fsm_state == "ESTOP":
+                # quad-sdk ignores READY(1) directly from SAFETY(4); reset via SIT(0) first.
+                self.get_logger().info("Recovering from ESTOP: resetting quad-sdk SAFETY -> SIT -> READY")
+                self.fsm_state = "RECOVERY_STAND"
+                self.recovery_step = 0
+                self.recovery_start_time = self._now_sec()
+                self.recovery_mode_sent = 0
+                self._publish_mode(0)  # SIT
+                self.cmd_vel_pub.publish(Twist())
+                return
             self.fsm_state = "STAND_UP"
-            self.stand_start_time = time.time()
-            mode_msg = UInt8()
-            mode_msg.data = 1  # READY
-            self.control_mode_pub.publish(mode_msg)
+            self.stand_start_time = self._now_sec()
+            self._publish_mode(1)  # READY
 
         elif cmd_str == "SIT_DOWN":
             self.fsm_state = "SIT_DOWN"
-            self.sit_start_time = time.time()
-            mode_msg = UInt8()
-            mode_msg.data = 0  # SIT
-            self.control_mode_pub.publish(mode_msg)
+            self.sit_start_time = self._now_sec()
+            self._publish_mode(0)  # SIT
             self.cmd_vel_pub.publish(Twist())
 
         elif cmd_str in ["BALANCE", "STAND"]:
+            if self.fsm_state == "ESTOP":
+                self.get_logger().warn("Cannot enter BALANCE directly from ESTOP; send STAND_UP or SIT_DOWN first.")
+                return
             self.fsm_state = "STAND"
-            mode_msg = UInt8()
-            mode_msg.data = 1  # READY
-            self.control_mode_pub.publish(mode_msg)
+            self._publish_mode(1)  # READY
             self.cmd_vel_pub.publish(Twist())
 
         elif cmd_str == "JUMP":
             if self.fsm_state in ["STAND", "WALK"]:
                 self.fsm_state = "JUMP"
                 self.jump_step = 0
-                self.jump_start_time = time.time()
+                self.jump_start_time = self._now_sec()
 
         elif cmd_str == "RECOVERY_STAND":
             self.fsm_state = "RECOVERY_STAND"
             self.recovery_step = 0
-            self.recovery_start_time = time.time()
+            self.recovery_start_time = self._now_sec()
+            self.recovery_mode_sent = 0
+            self._publish_mode(0)  # SIT
+            self.cmd_vel_pub.publish(Twist())
 
     def external_cmd_vel_callback(self, msg: Twist):
         """Forward external /cmd_vel to robot namespace when in operational state."""
@@ -298,7 +328,10 @@ class TeleopMapperNode(Node):
         self.execute_command(msg.data)
 
     def external_posture_callback(self, msg: Twist):
-        """Handle external posture commands."""
+        """Handle external posture commands, ignoring our own echoed publications."""
+        key = (round(msg.linear.z, 4), round(msg.angular.x, 4), round(msg.angular.y, 4))
+        if key == self._last_published_posture:
+            return
         if 0.15 <= msg.linear.z <= 0.38:
             self.target_height = msg.linear.z
         if abs(msg.angular.x) <= 0.35:
@@ -355,9 +388,9 @@ class TeleopMapperNode(Node):
 
     def fsm_timer_callback(self):
         """Periodic FSM state maintenance, behavior sequencing, and telemetry publication."""
-        now = time.time()
+        now = self._now_sec()
 
-        # Handle STAND_UP transition (robot_driver takes ~1.0s to interpolate)
+        # Handle STAND_UP transition (robot_driver takes ~1.0s sim time to interpolate)
         if self.fsm_state == "STAND_UP":
             if now - self.stand_start_time > 1.5:
                 self.fsm_state = "STAND"
@@ -369,7 +402,7 @@ class TeleopMapperNode(Node):
                 self.fsm_state = "SIT"
                 self.get_logger().info("SIT_DOWN completed successfully. Robot is now in SIT mode.")
 
-        # Handle JUMP 4-phase sequence
+        # Handle JUMP 4-phase sequence (posture_cmd only; quad-sdk does not subscribe)
         elif self.fsm_state == "JUMP":
             elapsed = now - self.jump_start_time
             if self.jump_step == 0:
@@ -394,39 +427,38 @@ class TeleopMapperNode(Node):
                     self.fsm_state = "STAND"
                     self.get_logger().info("JUMP sequence completed successfully")
 
-        # Handle RECOVERY_STAND 3-phase sequence
+        # Handle RECOVERY_STAND 3-phase sequence (SAFETY -> SIT -> READY -> STAND)
         elif self.fsm_state == "RECOVERY_STAND":
             elapsed = now - self.recovery_start_time
             if self.recovery_step == 0:
-                # Step 1: Fold legs into sit pose
-                mode_msg = UInt8()
-                mode_msg.data = 0  # SIT
-                self.control_mode_pub.publish(mode_msg)
-                if elapsed > 1.5:
+                if self.recovery_mode_sent != 0:
+                    self._publish_mode(0)  # SIT
+                    self.recovery_mode_sent = 0
+                if elapsed > 0.6:
                     self.recovery_step = 1
             elif self.recovery_step == 1:
-                # Step 2: Push upright from sit to stand
-                mode_msg = UInt8()
-                mode_msg.data = 1  # STAND / READY
-                self.control_mode_pub.publish(mode_msg)
-                if elapsed > 3.0:
+                if self.recovery_mode_sent != 1:
+                    self._publish_mode(1)  # STAND / READY
+                    self.recovery_mode_sent = 1
+                if elapsed > 2.1:
                     self.recovery_step = 2
             elif self.recovery_step == 2:
-                # Step 3: Settle in STAND
                 self.fsm_state = "STAND"
+                self.recovery_mode_sent = -1
                 self.get_logger().info("RECOVERY_STAND completed successfully")
+
+        # Keep publishing zero Twist while stopped so local_planner's low-pass
+        # cmd_vel filter (alpha=0.10, timeout=2.0s) decays immediately on stop/L1 release.
+        if self.fsm_state in ["STAND", "ESTOP", "SIT_DOWN", "RECOVERY_STAND"]:
+            self.cmd_vel_pub.publish(Twist())
 
         # Publish FSM state
         state_msg = String()
         state_msg.data = self.fsm_state
         self.fsm_state_pub.publish(state_msg)
 
-        # Publish posture command
-        posture_msg = Twist()
-        posture_msg.linear.z = float(self.target_height)
-        posture_msg.angular.x = float(self.target_roll)
-        posture_msg.angular.y = float(self.target_pitch)
-        self.posture_cmd_pub.publish(posture_msg)
+        # Publish posture command on change (avoids self-loop echo churn)
+        self._publish_posture()
 
         # Publish telemetry JSON
         telem = {

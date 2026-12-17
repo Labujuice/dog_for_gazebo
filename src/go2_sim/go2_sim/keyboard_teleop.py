@@ -21,7 +21,7 @@ from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Imu
-from std_msgs.msg import String, UInt8
+from std_msgs.msg import String
 
 
 class KeyboardTeleopNode(Node):
@@ -33,11 +33,10 @@ class KeyboardTeleopNode(Node):
         self.declare_parameter('robot_namespace', 'robot_1')
         self.robot_ns = self.get_parameter('robot_namespace').get_parameter_value().string_value
 
-        # Publishers
+        # Publishers: route all velocity and FSM commands through teleop_mapper
+        # so FSM gating (ESTOP / SIT / transitions) is never bypassed.
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
-        self.ns_cmd_vel_pub = self.create_publisher(Twist, f'/{self.robot_ns}/cmd_vel', 10)
         self.fsm_cmd_pub = self.create_publisher(String, '/go2/fsm_cmd', 10)
-        self.control_mode_pub = self.create_publisher(UInt8, f'/{self.robot_ns}/control/mode', 10)
         self.posture_cmd_pub = self.create_publisher(Twist, '/go2/posture_cmd', 10)
 
         # Feedback subscribers
@@ -50,6 +49,7 @@ class KeyboardTeleopNode(Node):
 
         # State variables
         self.current_fsm_state = "SIT"
+        self.fsm_received = False
         self.target_vx = 0.0
         self.target_vy = 0.0
         self.target_wz = 0.0
@@ -68,26 +68,24 @@ class KeyboardTeleopNode(Node):
         self.wz_step = 0.5
         self.turbo = False
 
-        # Terminal settings
+        # Terminal settings (put tty in raw mode once to avoid TCSAFLUSH dropping keys)
         self.settings = termios.tcgetattr(sys.stdin)
+        tty.setraw(sys.stdin.fileno(), when=termios.TCSADRAIN)
 
         # Timer for publishing cmd_vel at 20 Hz
         self.pub_timer = self.create_timer(0.05, self.publish_velocity)
         # Timer for updating screen dashboard at 10 Hz
         self.ui_timer = self.create_timer(0.1, self.render_dashboard)
-        # One-shot timer to ensure robot stands up upon teleop start
-        self.init_stand_timer = self.create_timer(1.0, self.initial_standup)
 
         self.get_logger().info("Keyboard Teleop Node Initialized.")
 
-    def initial_standup(self):
-        if self.init_stand_timer is not None:
-            self.init_stand_timer.cancel()
-            self.init_stand_timer = None
-        self.send_fsm("STAND_UP", quad_mode=1)
-
     def fsm_state_cb(self, msg: String):
+        self.fsm_received = True
         self.current_fsm_state = msg.data
+        if self.current_fsm_state in ("ESTOP", "SIT", "SIT_DOWN", "RECOVERY_STAND"):
+            self.target_vx = 0.0
+            self.target_vy = 0.0
+            self.target_wz = 0.0
 
     def odom_cb(self, msg: Odometry):
         p = msg.pose.pose.position
@@ -110,29 +108,30 @@ class KeyboardTeleopNode(Node):
         self.actual_rpy = [roll, pitch, yaw]
 
     def publish_velocity(self):
+        if self.current_fsm_state in ("ESTOP", "SIT", "SIT_DOWN", "RECOVERY_STAND"):
+            self.target_vx = 0.0
+            self.target_vy = 0.0
+            self.target_wz = 0.0
+            return
         cmd = Twist()
         scale = 1.5 if self.turbo else 1.0
         cmd.linear.x = self.target_vx * scale
         cmd.linear.y = self.target_vy * scale
         cmd.angular.z = self.target_wz * scale
         self.cmd_vel_pub.publish(cmd)
-        self.ns_cmd_vel_pub.publish(cmd)
 
-    def send_fsm(self, cmd_str: str, quad_mode: int = None):
-        msg = String()
-        msg.data = cmd_str
-        self.fsm_cmd_pub.publish(msg)
-
-        if quad_mode is not None:
-            m = UInt8()
-            m.data = quad_mode
-            self.control_mode_pub.publish(m)
-
+    def send_posture(self):
         posture = Twist()
         posture.linear.z = float(self.target_height)
         posture.angular.x = float(self.target_roll)
         posture.angular.y = float(self.target_pitch)
         self.posture_cmd_pub.publish(posture)
+
+    def send_fsm(self, cmd_str: str):
+        msg = String()
+        msg.data = cmd_str
+        self.fsm_cmd_pub.publish(msg)
+        self.send_posture()
 
     def render_dashboard(self):
         """Render real-time status HUD in terminal."""
@@ -154,8 +153,8 @@ class KeyboardTeleopNode(Node):
             "   W / S : 前進 / 後退 (vx)          Q / E : 原地左轉 / 右轉 (wz)",
             "   A / D : 左平移 / 右平移 (vy)      SPACE : 停止移動 (煞停平衡)",
             "   X     : 站立 (STAND_UP)          C     : 坐下折疊 (SIT_DOWN)",
-            "   B     : 平衡站立 (BALANCE)       J     : 執行跳躍 (JUMP)",
-            "   R / F : 軀幹高度 增 / 減         P/ESC : 緊急停止 (ESTOP)",
+            "   B     : 平衡站立 (BALANCE)       J     : 跳躍 (quad-sdk 未接線)",
+            "   R / F : 高度 (quad-sdk 未接線)   P/ESC : 緊急停止 (ESTOP)",
             "   1 / 2 : 普通 / Turbo 速度切換    Ctrl+C: 結束程式",
             "===================================================================",
         ]
@@ -164,53 +163,67 @@ class KeyboardTeleopNode(Node):
 
     def process_key(self, key):
         """Handle key press events."""
-        # If moving and currently sitting, ensure we trigger stand up
-        if key in ['w', 'W', 's', 'S', 'a', 'A', 'd', 'D', 'q', 'Q', 'e', 'E']:
-            if self.current_fsm_state in ["SIT", "SIT_DOWN"]:
-                self.send_fsm("STAND_UP", quad_mode=1)
+        move_keys = ('w', 'W', 's', 'S', 'a', 'A', 'd', 'D', 'q', 'Q', 'e', 'E')
+        # Block motion/jump while ESTOP is active; require X (STAND_UP) or C (SIT_DOWN) first
+        if self.current_fsm_state == "ESTOP" and key in move_keys + ('j', 'J'):
+            self.target_vx = 0.0
+            self.target_vy = 0.0
+            self.target_wz = 0.0
+            return
 
-        if key in ['w', 'W']:
+        # If moving and currently sitting, trigger stand up
+        if key in move_keys and self.current_fsm_state in ("SIT", "SIT_DOWN"):
+            self.send_fsm("STAND_UP")
+
+        if key in ('w', 'W'):
             self.target_vx = min(0.6, self.target_vx + self.vx_step)
-        elif key in ['s', 'S']:
+        elif key in ('s', 'S'):
             self.target_vx = max(-0.4, self.target_vx - self.vx_step)
-        elif key in ['a', 'A']:
+        elif key in ('a', 'A'):
             self.target_vy = min(0.4, self.target_vy + self.vy_step)
-        elif key in ['d', 'D']:
+        elif key in ('d', 'D'):
             self.target_vy = max(-0.4, self.target_vy - self.vy_step)
-        elif key in ['q', 'Q']:
+        elif key in ('q', 'Q'):
             self.target_wz = min(1.0, self.target_wz + self.wz_step)
-        elif key in ['e', 'E']:
+        elif key in ('e', 'E'):
             self.target_wz = max(-1.0, self.target_wz - self.wz_step)
         elif key == ' ':
             self.target_vx = 0.0
             self.target_vy = 0.0
             self.target_wz = 0.0
-            self.send_fsm("BALANCE", quad_mode=1)
-        elif key in ['x', 'X']:
-            self.send_fsm("STAND_UP", quad_mode=1)
-        elif key in ['c', 'C']:
+            self.cmd_vel_pub.publish(Twist())
+            self.send_fsm("BALANCE")
+        elif key in ('x', 'X'):
             self.target_vx = 0.0
             self.target_vy = 0.0
             self.target_wz = 0.0
-            self.send_fsm("SIT_DOWN", quad_mode=0)
-        elif key in ['b', 'B']:
+            self.send_fsm("STAND_UP")
+        elif key in ('c', 'C'):
             self.target_vx = 0.0
             self.target_vy = 0.0
             self.target_wz = 0.0
-            self.send_fsm("BALANCE", quad_mode=1)
-        elif key in ['j', 'J']:
+            self.cmd_vel_pub.publish(Twist())
+            self.send_fsm("SIT_DOWN")
+        elif key in ('b', 'B'):
+            self.target_vx = 0.0
+            self.target_vy = 0.0
+            self.target_wz = 0.0
+            self.cmd_vel_pub.publish(Twist())
+            self.send_fsm("BALANCE")
+        elif key in ('j', 'J'):
             self.send_fsm("JUMP")
-        elif key in ['p', 'P', '\x1b']:  # P or ESC
+        elif key in ('p', 'P', '\x1b'):  # P or standalone ESC
             self.target_vx = 0.0
             self.target_vy = 0.0
             self.target_wz = 0.0
-            self.send_fsm("ESTOP", quad_mode=4)
-        elif key in ['r', 'R']:
+            self.cmd_vel_pub.publish(Twist())
+            self.send_fsm("ESTOP")
+        elif key in ('r', 'R'):
             self.target_height = min(0.38, round(self.target_height + 0.02, 2))
-            self.send_fsm("POSTURE")
-        elif key in ['f', 'F']:
+            self.send_posture()
+        elif key in ('f', 'F'):
             self.target_height = max(0.15, round(self.target_height - 0.02, 2))
-            self.send_fsm("POSTURE")
+            self.send_posture()
         elif key == '1':
             self.turbo = False
             self.speed_mode = "NORMAL"
@@ -222,15 +235,25 @@ class KeyboardTeleopNode(Node):
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.settings)
 
 
-def getKey(settings):
-    tty.setraw(sys.stdin.fileno())
-    rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
-    if rlist:
-        key = sys.stdin.read(1)
-    else:
-        key = ''
-    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
-    return key
+def getKey():
+    fd = sys.stdin.fileno()
+    rlist, _, _ = select.select([fd], [], [], 0.02)
+    if not rlist:
+        return ''
+    ch = os.read(fd, 1)
+    if not ch:
+        return ''
+    # Ignore multi-byte ANSI escape sequences (e.g. arrow keys) instead of triggering ESTOP.
+    # Use os.read() directly so TextIOWrapper buffering does not hide trailing bytes from select().
+    if ch == b'\x1b':
+        r2, _, _ = select.select([fd], [], [], 0.01)
+        if r2:
+            while r2:
+                os.read(fd, 1)
+                r2, _, _ = select.select([fd], [], [], 0.005)
+            return ''
+        return '\x1b'
+    return ch.decode('utf-8', errors='ignore')
 
 
 def main(args=None):
@@ -239,8 +262,9 @@ def main(args=None):
 
     try:
         while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.01)
-            key = getKey(node.settings)
+            for _ in range(5):
+                rclpy.spin_once(node, timeout_sec=0.0)
+            key = getKey()
             if key == '\x03':  # Ctrl+C
                 break
             elif key != '':
