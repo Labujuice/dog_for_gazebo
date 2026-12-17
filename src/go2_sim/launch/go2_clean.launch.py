@@ -1,10 +1,42 @@
-import os
+import json
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, GroupAction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, GroupAction, OpaqueFunction
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node, PushRosNamespace
 from launch_ros.substitutions import FindPackageShare
+
+
+def _launch_quad_gazebo(context, *args, **kwargs):
+    robot_name = LaunchConfiguration('robot_name').perform(context)
+    init_pose = LaunchConfiguration('init_pose').perform(context)
+    world = LaunchConfiguration('world').perform(context)
+    gui = LaunchConfiguration('gui').perform(context)
+    rviz = LaunchConfiguration('rviz').perform(context)
+    use_sim_time = LaunchConfiguration('use_sim_time').perform(context)
+
+    robot_configs_json = json.dumps([{
+        'name': robot_name,
+        'type': 'go2',
+        'controller': 'inverse_dynamics',
+        'init_pose': init_pose,
+    }])
+
+    quad_utils_pkg = FindPackageShare('quad_utils')
+    return [
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                PathJoinSubstitution([quad_utils_pkg, 'launch', 'quad_gazebo.py'])
+            ),
+            launch_arguments={
+                'world': world,
+                'gui': gui,
+                'rviz': rviz,
+                'use_sim_time': use_sim_time,
+                'robot_configs': robot_configs_json,
+            }.items(),
+        )
+    ]
 
 
 def generate_launch_description():
@@ -42,33 +74,13 @@ def generate_launch_description():
     ]
 
     robot_name = LaunchConfiguration('robot_name')
-    gui = LaunchConfiguration('gui')
-    rviz = LaunchConfiguration('rviz')
-    world = LaunchConfiguration('world')
     use_sim_time = LaunchConfiguration('use_sim_time')
-    init_pose = LaunchConfiguration('init_pose')
 
     quad_utils_pkg = FindPackageShare('quad_utils')
 
     # 1. Gazebo + Robot Bringup (gz_sim, clock bridge, ros2_control, robot_driver)
-    # Construct robot_configs JSON for Go2
-    # Note: quad_gazebo.py parses robot_configs and includes robot_bringup.py
-    robot_configs_arg = [
-        '[{"name": "robot_1", "type": "go2", "controller": "inverse_dynamics", "init_pose": "-x 0.0 -y 0.0 -z 0.4"}]'
-    ]
-
-    quad_gazebo_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            PathJoinSubstitution([quad_utils_pkg, 'launch', 'quad_gazebo.py'])
-        ),
-        launch_arguments={
-            'world': world,
-            'gui': gui,
-            'rviz': rviz,
-            'use_sim_time': use_sim_time,
-            'robot_configs': robot_configs_arg,
-        }.items(),
-    )
+    # Build robot_configs JSON from declared robot_name and init_pose LaunchArguments.
+    quad_gazebo_launch = OpaqueFunction(function=_launch_quad_gazebo)
 
     # 2. Planning Stack: Local Planner (NMPC) + Body Force Estimator
     planning_launch = GroupAction([
