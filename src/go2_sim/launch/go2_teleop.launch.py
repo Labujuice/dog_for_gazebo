@@ -39,6 +39,11 @@ def generate_launch_description():
             default_value='true',
             description='Use simulation clock'
         ),
+        DeclareLaunchArgument(
+            'init_pose',
+            default_value='-x 0.0 -y 0.0 -z 0.4',
+            description='Initial spawn pose for Go2 (Z >= 0.35m to prevent ground clipping)'
+        ),
     ]
 
     joy_dev = LaunchConfiguration('joy_dev')
@@ -47,6 +52,7 @@ def generate_launch_description():
     robot_name = LaunchConfiguration('robot_name')
     world = LaunchConfiguration('world')
     use_sim_time = LaunchConfiguration('use_sim_time')
+    init_pose = LaunchConfiguration('init_pose')
 
     go2_sim_pkg = FindPackageShare('go2_sim')
     config_filepath = PathJoinSubstitution([
@@ -88,6 +94,7 @@ def generate_launch_description():
             'robot_name': robot_name,
             'world': world,
             'use_sim_time': use_sim_time,
+            'init_pose': init_pose,
         }.items(),
     )
 

@@ -40,7 +40,7 @@ function preflight() {
             missing=1
         fi
     done
-    if ! find "$PROJECT_DIR/src/quad-sdk" -maxdepth 3 -type d -name "go2_description" 2>/dev/null | grep -q .; then
+    if ! find -L "$PROJECT_DIR/src/quad-sdk" -maxdepth 3 -type d -name "go2_description" 2>/dev/null | grep -q .; then
         echo "preflight 缺件: src/quad-sdk 內找不到 go2_description 目錄"
         missing=1
     fi
@@ -288,6 +288,7 @@ case "$ACTION" in
     *)
         echo "使用方式: $0 [start|keyboard|sim|teleop|compile|build|test|bash|all|preflight]"
         echo "  (無參數或 start): 一鍵自動檢查編譯並啟動 Gazebo 模擬與 WASD 鍵盤控制儀表板"
+        echo "  preflight       : 檢查 A 版 quad-sdk 必要檔案與 go2_description 目錄"
         echo "  keyboard        : 單獨啟動 WASD 鍵盤控制儀表板"
         echo "  sim             : 啟動 Gazebo Clean World 模擬"
         echo "  teleop          : 啟動 PS4 手把遙控與模擬"

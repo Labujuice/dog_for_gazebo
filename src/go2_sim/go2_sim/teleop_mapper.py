@@ -19,6 +19,7 @@ from sensor_msgs.msg import Joy, Imu, JointState
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String, UInt8, Header
+from quad_msgs.msg import RobotState
 
 
 class TeleopMapperNode(Node):
@@ -123,12 +124,14 @@ class TeleopMapperNode(Node):
             Twist, '/go2/posture_cmd', self.external_posture_callback, 10)
 
         # Telemetry / State feedback subscribers
+        # Note: quad-sdk Gazebo publishes /{ns}/state/ground_truth (RobotState) and
+        # /{ns}/joint_states (JointState) rather than /{ns}/odom or /{ns}/state/joints.
         self.imu_sub = self.create_subscription(
             Imu, f'/{self.robot_ns}/imu', self.imu_callback, 10)
-        self.odom_sub = self.create_subscription(
-            Odometry, f'/{self.robot_ns}/odom', self.odom_callback, 10)
+        self.gt_state_sub = self.create_subscription(
+            RobotState, f'/{self.robot_ns}/state/ground_truth', self.gt_state_callback, 10)
         self.joints_sub = self.create_subscription(
-            JointState, f'/{self.robot_ns}/state/joints', self.joints_callback, 10)
+            JointState, f'/{self.robot_ns}/joint_states', self.joints_callback, 10)
 
         # Timer for FSM state machine updates & telemetry (50 Hz)
         self.timer = self.create_timer(0.02, self.fsm_timer_callback)
@@ -330,6 +333,17 @@ class TeleopMapperNode(Node):
 
         # Relay to /imu
         self.imu_relay_pub.publish(msg)
+
+    def gt_state_callback(self, msg: RobotState):
+        """Convert quad-sdk RobotState ground truth to Odometry and relay to /odom."""
+        odom = Odometry()
+        odom.header = msg.header
+        if not odom.header.frame_id:
+            odom.header.frame_id = 'map'
+        odom.child_frame_id = 'body'
+        odom.pose.pose = msg.body.pose
+        odom.twist.twist = msg.body.twist
+        self.odom_relay_pub.publish(odom)
 
     def odom_callback(self, msg: Odometry):
         """Relay odom to global /odom."""
