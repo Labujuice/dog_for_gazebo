@@ -88,7 +88,7 @@ class Controller:
         if not math.isfinite(m.data):
             return
         with self._lock:
-            self.height_target = 0.09 if m.data < 0 else m.data  # negative = lie
+            self.height_target = 0.09 if m.data < 0 else max(0.09, min(0.39, m.data))  # negative = lie
 
     def _jump(self, m):
         if not math.isfinite(m.data):
@@ -174,10 +174,10 @@ class Controller:
                     lift = lift_max * (1 - math.cos(2*math.pi*s)) / 2
             else:
                 sweep, lift = 0.0, 0.0
-            fx = (vx * stride_k + yaw_eff * hy * 0.15) * sweep
+            fx = (vx * stride_k - yaw_eff * hy * 0.15) * sweep
             if walk and moving:
                 fx += WALK_FX_BIAS
-            fy = (vy * stride_k * 0.9 - yaw_eff * hx * 0.15) * sweep
+            fy = (vy * stride_k * 0.9 + yaw_eff * hx * 0.15) * sweep
             cap = WALK_ATT_CLAMP if walk else 0.06
             clamp = lambda v: max(-cap, min(cap, v))  # cap: avoid rearing feedback
             leg_h = (self.height - lift
