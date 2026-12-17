@@ -12,10 +12,15 @@
 
 ## 啟動
 ```bash
-./run_standalone.sh                 # 開 gz GUI + 步態控制器
+./run_standalone.sh                 # 開 gz GUI + 步態控制器（啟動時暫停，需按 Play 或 service 解除）
 ./run_standalone.sh --headless-test # 無頭全套行為測試（walk/posture/jump/jump_crouch/watchdog）
 python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定，RESULT FELL）
 ```
+
+> **啟動與互動操作注意**：
+> - `run_standalone.sh` 執行 `gz sim .../standalone_world.sdf` **未加 `-r`**，GUI 啟動時模擬為**暫停狀態**，需按左下角 Play，或呼叫 `gz service` `/world/go2_standalone/control`（`pause: false`）才開始步進。
+> - repo **未內建 B 版互動式鍵盤 teleop 腳本**；操作僅透過下方 `gz.transport13` topics（不建議互動式單發 `gz topic -p`，見下方延遲與掉包說明）。
+> - `run_standalone.sh` 可透過 `GO2_PYTHON` 環境變數指定 Python 執行檔（預設 `python3`）。
 
 ## 控制 topic（gz transport）
 | Topic | 型別 | 說明 |
@@ -39,6 +44,11 @@ python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定
 - **正值姿態高度夾限（`8fa756d`）**：修正前送入 `0.60` 會超出腿長上限（`~0.39 m`），切回 `0.32` 須等約 1.5–2.0s 才開始下降。現已將正值 `posture` 夾限至 `[0.09, 0.39]`（負值仍代表趴下 `0.09`），超限指令切回後立即下降。
 - **跳躍高度還原**：觸發跳躍時記錄跳前 `height_target`，於收尾恢復與完成時還原（例如從蹲姿 `h=0.20` 跳躍後回到 `h=0.20`，而非寫死 `0.32`）。
 - **輸入防護與姿態保持**：`_cmd` / `_posture` / `_jump` / `_gait` 均以 `math.isfinite` 過濾 NaN/Inf；`YAW_HOLD` 與 `yaw_target` 更新已移出四腿迴圈，每個 `step()` 執行一次。
+
+### 常用 `GO2_*` 環境變數
+- `run_standalone.sh`：`GO2_PYTHON`（預設 `python3`）
+- `gait_controller.py`：`GO2_CMD_TIMEOUT`（`0.5`s，`<=0` 停用）、`GO2_FREQ`（`2.0`）、`GO2_STRIDE_K`（`0.14`）、`GO2_LIFT`（`0.06`）、`GO2_SPLAY`（`0.06`）、`GO2_ROLL_K`（`0.10`）、`GO2_PITCH_K`（`0.10`）、`GO2_WALK_FREQ`（`1.2`）、`GO2_WALK_LIFT`（`0.13`）、`GO2_WALK_STRIDE_K`（`0.36`）、`GO2_WALK_ATT_K`（`0.25`）、`GO2_WALK_PHASE_ORDER`（`0`）、`GO2_WALK_ATT_CLAMP`（`0.06`）、`GO2_WALK_FX_BIAS`（`-0.03`）、`GO2_WALK_SPLAY`（`0.20`）、`GO2_WALK_DUTY`（`0.75`）、`GO2_YAW_DAMP`（`0.0`）、`GO2_YAW_HOLD`（`0.0`）、`GO2_ATT_RATE_K`（`0.0`）
+- `sim_test.py`（`stairs`）：`GO2_TEST_GAIT`（`1`）、`GO2_TEST_HEIGHT`（`0.32`）、`GO2_TEST_CLIMB_SECS`（`12`）
 
 ## SDF 規格與 `const.xacro` 對照
 `src/go2_sim/models/go2/model.sdf` 已通過 `gz sdf -k`（`Valid.`）：
@@ -88,9 +98,11 @@ python3 src/go2_sim/scripts/sim_test.py stairs  # 樓梯場景（已知不穩定
   - `walk 3.81s`: `+0.48 m/s`、`by=+1.080`、`dyaw=+0.569`、`|r|max=0.174`
   - `trot 2.98s`: `+0.42 m/s`、`by=+0.087`、`dyaw=-0.030`、`|r|max=0.056`
   - `nan`/`inf` 拒絕。
+- **Gazebo 3D GUI 實測（Xwayland `:0`）**：`standalone_world.sdf` + `gait_controller.py` 於 `go2-quadruped-control:latest`（Intel UHD 620 `/dev/dri`、`GZ_PARTITION=go2_standalone`、唯讀掛載 `$XAUTHORITY` 至 `/tmp/.Xauth`，未修改 `xhost`）實測確認：`Gazebo Sim` (`gz-sim-gui`) `1000x845` 已映射，0 Qt/X11/GLX/OGRE 錯誤；透過 `/world/go2_standalone/control`（`pause: false`）解除暫停後 `rtf=1.000`、`pos=(-0.035, -0.000, 0.339)`、`roll=-0.01°`、`pitch=-0.34°`、`yaw=-0.21°`。
 - **視覺檢查（`ogre2` + `LIBGL_ALWAYS_SOFTWARE=1`）**：姿勢與幾何正確（直立、深色頭部朝 `+x`、膝關節向後彎、趴姿貼地）；小瑕疵為 hip 圓柱採直立擺放、腳掌球體無 `<visual>`。
 
 已知限制與未重測項目：
+- **`run_standalone.sh` 預設暫停且無內建互動式鍵盤 teleop**：`gz sim` 未加 `-r`（需按 Play 或呼叫 `/world/go2_standalone/control` `pause: false`），且 repo 未附 B 版互動式鍵盤腳本。
 - **低 RTF 跳躍失敗**：在低 RTF（軟體渲染）環境下跳躍兩次皆翻覆（`z=0.101` 崩塌／`r=3.135, p=-1.31` 後空翻），主因 `gait_controller.py` 在 `run()` 中使用 wall time 而非 sim clock。
 - **`gz topic -p` 單次 CLI 延遲與掉包**：單次呼叫耗時 `~0.933–0.936s`（大於預設 `0.5s` watchdog），且即使 `rc=0` 仍因 discovery race 靜默遺失約 20–30% 訊息。
 - **與 A 版（`quad-sdk`）並存注意事項**：控制／感測 topic 零衝突，但 (a) 兩版皆在 `GZ_SIM_RESOURCE_PATH` 定義 `model://go2`（A 放前面會使 `standalone_world.sdf` 尋找 `go2_description/models/go2/go2.sdf` 而崩潰；B 放前面會使 `quad-sdk` 缺少 `dae/` mesh），(b) 兩版皆發布 gz `/clock`，同時開兩個 `gz sim` server 時需設定不同的 `GZ_PARTITION`。

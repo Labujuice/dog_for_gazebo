@@ -1,4 +1,4 @@
-# quad-sdk 原版狗稽核（2026-12-17，含容器無頭實測）
+# quad-sdk 原版狗稽核（2026-12-17，含無頭與 GUI 實測）
 
 > 更正：本文件初版宣稱 pin 的 quad-sdk 是 ROS 1 式、無 Go2，經查
 > submodule pin `cd220bbd` 目錄後證實**錯誤**；以下為更正後事實與無頭驗證結果。
@@ -37,16 +37,25 @@ include 的檔案都存在（`src/quad-sdk` 維持於 `cd220bbd` 未修改）。
    - `AFTER_YAW`（3s sim @ `wz=0.6`）：`dyaw=+69.6deg`（`wz=+0.534`）
    - `AFTER_STOP`（2s sim @ `0`）：`fsm=STAND vel=(+0.006,-0.003,+0.002)`
    - `AFTER_SIT_DOWN`（3s sim）：`fsm=SIT pos=(+0.914,-0.088,+0.105)`
-4. **`test_go2_behaviors.py` 冷啟動無頭實測**（`d12834d`，於冷啟動即執行，總耗時 `68.165s`）：
-   **7/7 通過**（加入 `setUpClass` 就緒等待：`/odom >= 20`、`/imu >= 1`、`fsm != UNKNOWN`、`STAND` 且 `0.20 <= z <= 0.34`；補上 `TEST 4` 全向位移斷言、`TEST 6` 真實 Z 高度斷言、`TEST 7` ESTOP 等待與阻擋 `cmd_vel` 漂移檢查）：
-   - `TEST 1` 靜態站立穩定性：`Z std=0.29mm`、`Roll=0.00°`、`Pitch=0.43°`
-   - `TEST 2` 站立 Z 軸震盪檢查（未注入自由落體墜落）：resting Z range `0.57mm`
-   - `TEST 3` Trot 前進：`dx=+0.98m`
-   - `TEST 4` 全向移動：`lat_dy=+0.41m`、`back_dx=-0.55m`、`dyaw=+37.0°`
-   - `TEST 5` 平衡穩定度檢查（未注入外部 20 N 側向衝量）：`Roll std=0.01°`、`Pitch std=0.00°`
-   - `TEST 6` 坐下站起循環：3 次皆達 `SIT z < 0.16m` / `STAND z > 0.22m`
-   - `TEST 7` 緊急停止：`ESTOP=0.176s`，後續 `cmd_vel` 漂移 `0.033m`
-   （修正前 `8fd7e25` 時期於 `t=3s` 啟動曾為 6/7，僅 TEST 1 於起身途中取樣未過。）
+4. **`test_go2_behaviors.py` 冷啟動無頭實測**（加入 `setUpClass` 就緒等待：`/odom >= 20`、`/imu >= 1`、`fsm != UNKNOWN`、`STAND` 且 `0.20 <= z <= 0.34`；補上 `TEST 4` 全向位移斷言、`TEST 6` 真實 Z 高度斷言、`TEST 7` ESTOP 等待與阻擋 `cmd_vel` 漂移檢查）：
+   - **`d12834d` 該輪（`68.165s`）：7/7 通過**
+     - `TEST 1` 靜態站立穩定性：`Z std=0.29mm`、`Roll=0.00°`、`Pitch=0.43°`
+     - `TEST 2` 站立 Z 軸震盪檢查（未注入自由落體墜落）：resting Z range `0.57mm`
+     - `TEST 3` Trot 前進：`dx=+0.98m`
+     - `TEST 4` 全向移動：`lat_dy=+0.41m`、`back_dx=-0.55m`、`dyaw=+37.0°`
+     - `TEST 5` 平衡穩定度檢查（未注入外部 20 N 側向衝量）：`Roll std=0.01°`、`Pitch std=0.00°`
+     - `TEST 6` 坐下站起循環：3 次皆達 `SIT z < 0.16m` / `STAND z > 0.22m`
+     - `TEST 7` 緊急停止：`ESTOP=0.176s`，後續 `cmd_vel` 漂移 `0.033m`（`< 0.05m`）
+   - **`25fc776` 重跑（`68.581s`，exit `1`）：6/7 通過、1 失敗（`TEST 7` 邊界 flake）**
+     - `TEST 1`：`Z std=0.43mm`、`Max |Roll|=0.00°`、`Max |Pitch|=0.41°`
+     - `TEST 2`：resting Z range `0.63mm`（未注入墜落）
+     - `TEST 3`：`dx=+0.90m`、`dy=-0.02m`、`dist=0.90m`
+     - `TEST 4`：`lat_dy=+0.32m`、`back_dx=-0.53m`、`dyaw=+26.1°`
+     - `TEST 5`：`Roll std=0.00°`、`Pitch std=0.00°`（未注入衝量）
+     - `TEST 6`：3 次 sit-stand 完成
+     - `TEST 7`：`ESTOP=0.150s`，後續 `cmd_vel` 漂移 `0.057m`（`0.0567m`，超過 `< 0.05m` 斷言）
+     - 原因：`test_07_emergency_stop` 於 `speed < 0.05` 且 `fsm == "ESTOP"` 當下立即取樣 `p0`，未等待機器狗倒地穩定；`sim.log` 亦見 ESTOP 後 `local_planner` 短暫耗時尖峰（`105.794–273.243 ms`，穩態約 `18–20 ms`）。兩輪實測漂移落在 `0.033–0.057m` 邊界。
+   - （修正前 `8fd7e25` 時期於 `t=3s` 啟動曾為 6/7，僅 TEST 1 於起身途中取樣未過。）
 5. **Teleop 與 Launch 修正與實測**（`d12834d`，`go2-quadruped-control:latest` headless、`src/quad-sdk` `:ro`）：
    - **`keyboard_teleop.py`**（真實 PTY → `go2_clean.launch.py gui:=false`）：
      - 移除直連 `/{ns}/cmd_vel` 與 `/{ns}/control/mode` 發布，統一經 `teleop_mapper` 做 FSM 閘門（修正前在 `ESTOP` 中仍繞過發送 `10/10` 非零 `(0.3,0,0)`）；`ESTOP` 阻擋移動/跳躍鍵，`SIT`/`SIT_DOWN`/`ESTOP`/`RECOVERY_STAND` 歸零並抑制 `/cmd_vel`，不再送出無效的 `"POSTURE"` 至 `/go2/fsm_cmd`。
@@ -64,6 +73,11 @@ include 的檔案都存在（`src/quad-sdk` 維持於 `cd220bbd` 未修改）。
      - 新增 `enable_teleop_twist_joy`（預設 `false`），讓 `teleop_mapper` 成為唯一 `/joy -> /{ns}/cmd_vel` 映射節點，避免雙重發布與 turbo 倍率衝突（`0.9` vs `1.0`）。
      - 實測通過：預設與 `enable_teleop_twist_joy:=true` 皆 0 error（`device_id=2`；`/joy_node`、`/teleop_mapper`、`/teleop_twist_joy_node` 皆正常啟動）。
 
+6. **Gazebo 3D GUI 實測**（`25fc776`，`go2_clean.launch.py gui:=true`，`src`/`build`/`install` `:ro`、`--tmpfs /ros2_ws/log`）：
+   - Host Xwayland `:0`、Intel UHD 620（`/dev/dri/card1`、`renderD128`），因 `xhost` 維持 `SI:localuser:kenny`，改以唯讀掛載 `$XAUTHORITY` 至 `/tmp/.Xauth` 並設 `DISPLAY=:0`、`XAUTHORITY=/tmp/.Xauth`、`QT_X11_NO_MITSHM=1`、`--device /dev/dri:/dev/dri` 通過，**未修改 `xhost`**。
+   - `gz sim gui` / `gz sim server` 皆 0 Qt/X11/GLX/OGRE 錯誤；`xwininfo` 確認 `Gazebo Sim` (`gz-sim-gui`) `1000x845` 已映射於 `:0`。
+   - 機器狗穩定站立：`fsm=STAND`、`pos=(-0.010, 0.001, 0.270)`、`roll=0.01°`、`pitch=-0.42°`、`yaw=-0.15°`。
+
 ## 未接線至 `quad-sdk` 的功能
 - **`/go2/posture_cmd` 完全未接線**（實測 `pubs=1 subs=2`，`quad-sdk` 端 **0 subscriber**）：
   - `L2/R2` / `r`/`f` 高度調整：無效（實測 `z` 維持 `0.269–0.271m`）。
@@ -72,18 +86,22 @@ include 的檔案都存在（`src/quad-sdk` 維持於 `cd220bbd` 未修改）。
   - 原因：`local_planner.cpp` 將 `cmd_vel_[2..4]` 歸零，並僅於啟動時讀取固定 `desired_height: 0.3`；若不修改 `src/quad-sdk` 無法支援上述動作。
 
 ## 還沒驗證的 / 已知限制
-1. 全新機器從頭建置 Docker 映像與 colcon 編譯（本次實測沿用既有映像與已編譯之 `quad-sdk`）。
-2. GUI 畫面渲染與實體 PS4 DualShock 4 手把硬體操控。
+1. 全新機器從頭建置 Docker 映像與 `colcon build`（本次實測沿用既有映像與已編譯之 `quad-sdk`）。
+2. 實體 PS4 DualShock 4 手把硬體操控（GUI 已於 Xwayland `:0` / Intel UHD 620 驗證通過）。
 3. **`quad-sdk` 翻覆無法自救**：若機器狗翻倒至 `Roll ≈ ±180°`，無法自行翻正。
-4. **`test_go2_behaviors.py` 測試涵蓋範圍限制**：`TEST 2` 與 `TEST 5` 實際僅檢查靜態站立穩定度，未注入自由落體墜落或外部 20 N 衝量。
+4. **`test_go2_behaviors.py` 限制**：`TEST 2` 與 `TEST 5` 實際僅檢查靜態站立穩定度，未注入自由落體墜落或外部 20 N 衝量；`TEST 7` 漂移存在邊界 flake（兩輪實測 `0.033–0.057m` vs `< 0.05m` 斷言）。
 5. **其他細節**：`/{ns}/imu` 實測頻率僅 `~2 Hz`（`2.07 Hz`）；`keyboard_teleop.py` 尚有一個無害未使用的 `self.fsm_received` 欄位。
 
-## preflight
+## preflight 與 `run.sh` UX 限制
 `./run.sh` 已恢復可執行權限（`100755`），`preflight()` 改用 `find -L` 支援 symlinked `src/quad-sdk`，並在 usage help 補上 `preflight` 說明。實測：
 - 缺 `src/quad-sdk` → exit `1`（列出缺件）
 - `GO2_SKIP_PREFLIGHT=1 ./run.sh preflight` → exit `0`
 - symlinked `src/quad-sdk` → exit `0`（`=== preflight 通過 ===`）
 - `./run.sh help` → 印出含 `preflight` 說明之 usage（exit `1`）
 
+`./run.sh` 已知限制：
+- **`run.sh test`**（`run.sh:236-253`）：預設假設模擬已在執行（不會啟動 `go2_clean.launch.py`）、使用 `docker run --rm -it`（無 TTY / CI / pipe 會失敗）、以 rw 掛載 `src`/`build`/`install`/`log` 並開 `--privileged`，且未 `source /ros2_ws/src/setup_env.sh`（對僅用 `rclpy` 與標準 msg 的 `test_go2_behaviors.py` 無礙）。
+- **Xwayland / `XAUTHORITY`**：`run.sh` 僅執行 `xhost +local:root` 並掛載 `/tmp/.X11-unix`，未掛載 `XAUTHORITY`；嚴格 `xhost` 環境下需比照上方 GUI 實測改掛 `$XAUTHORITY`。
+
 ## 移植評估結論
-不需移植。A 版已在 `go2-quadruped-control:latest` 完成無頭端到端站立／行走／旋轉／坐下與 relay 驗證；下一步是在有 GPU 與手把的環境驗證 GUI 與 PS4 遙控。
+不需移植。A 版已在 `go2-quadruped-control:latest` 完成無頭端到端站立／行走／旋轉／坐下、relay 與 Xwayland Gazebo 3D GUI 驗證；下一步僅剩實體 PS4 手把操控與全新環境 `docker build` / `colcon build` 驗證。
